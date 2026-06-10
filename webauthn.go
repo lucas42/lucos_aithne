@@ -38,8 +38,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	gwebauthn "github.com/go-webauthn/webauthn/webauthn"
+	"github.com/google/uuid"
 	"lucos_aithne/store"
 	"lucos_aithne/token"
 )
@@ -149,8 +149,16 @@ func loadWebAuthnUserByPrincipal(s *store.Store, p *store.Principal) (*webAuthnU
 // --- Registration ceremony ---
 
 type registerBeginRequest struct {
-	ContactID string `json:"contact_id"`
-	Label     string `json:"label"` // human-readable device label, e.g. "MacBook Touch ID"
+	InviteToken string `json:"invite_token"` // single-use admin-issued enrolment token
+	Label       string `json:"label"`        // human-readable device label, e.g. "MacBook Touch ID"
+}
+
+// registerBeginResponse is returned to the client on a successful begin.
+// It carries the standard PublicKeyCredentialCreationOptions alongside the
+// contact_id (derived from the invite) so the client can pass it to finish.
+type registerBeginResponse struct {
+	PublicKey interface{} `json:"publicKey"`
+	ContactID string      `json:"contact_id"`
 }
 
 func handleRegisterBegin(s *store.Store, wa *gwebauthn.WebAuthn, cs *ceremonyStore) http.HandlerFunc {
@@ -164,22 +172,47 @@ func handleRegisterBegin(s *store.Store, wa *gwebauthn.WebAuthn, cs *ceremonySto
 			http.Error(w, "400 Bad Request — invalid JSON", http.StatusBadRequest)
 			return
 		}
-		if req.ContactID == "" {
-			http.Error(w, "400 Bad Request — contact_id is required", http.StatusBadRequest)
+		if req.InviteToken == "" {
+			http.Error(w, "401 Unauthorized — invite_token is required", http.StatusUnauthorized)
 			return
 		}
 
-		// Get or create the human principal for this contact ID.
-		p, err := s.GetPrincipalByExternalID(store.PrincipalClassHuman, req.ContactID)
+		// Validate and consume the invite token (single-use).
+		// Consuming at begin (not finish) ensures the token cannot be replayed
+		// across multiple begin attempts — the ceremony session is the gate for finish.
+		inv, err := s.GetInvite(req.InviteToken)
 		if errors.Is(err, store.ErrNotFound) {
-			p, err = s.CreatePrincipal(store.PrincipalClassHuman, req.ContactID)
-			if err != nil {
-				log.Printf("register/begin: create principal %q: %v", req.ContactID, err)
-				http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
-				return
-			}
-		} else if err != nil {
-			log.Printf("register/begin: lookup principal %q: %v", req.ContactID, err)
+			http.Error(w, "401 Unauthorized — invalid invite token", http.StatusUnauthorized)
+			return
+		}
+		if err != nil {
+			log.Printf("register/begin: get invite: %v", err)
+			http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
+			return
+		}
+		if !inv.IsValid(time.Now()) {
+			http.Error(w, "401 Unauthorized — invite token has expired or already been used", http.StatusUnauthorized)
+			return
+		}
+		if err := s.ConsumeInvite(req.InviteToken); err != nil {
+			log.Printf("register/begin: consume invite: %v", err)
+			http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
+			return
+		}
+
+		contactID := inv.ContactID
+
+		// The principal must already exist (created by handleAdminEnrolments when
+		// the invite was issued). If it is somehow missing, return 500 — this is
+		// an internal consistency problem, not a user error.
+		p, err := s.GetPrincipalByExternalID(store.PrincipalClassHuman, contactID)
+		if errors.Is(err, store.ErrNotFound) {
+			log.Printf("register/begin: principal missing for contact %q (invite was valid — data inconsistency)", contactID)
+			http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
+			return
+		}
+		if err != nil {
+			log.Printf("register/begin: lookup principal %q: %v", contactID, err)
 			http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
 			return
 		}
@@ -188,7 +221,7 @@ func handleRegisterBegin(s *store.Store, wa *gwebauthn.WebAuthn, cs *ceremonySto
 		// (prevents registering the same authenticator twice).
 		existingCreds, err := s.ListCredentialsByPrincipal(p.ID)
 		if err != nil {
-			log.Printf("register/begin: list credentials %q: %v", req.ContactID, err)
+			log.Printf("register/begin: list credentials %q: %v", contactID, err)
 			http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
 			return
 		}
@@ -207,17 +240,22 @@ func handleRegisterBegin(s *store.Store, wa *gwebauthn.WebAuthn, cs *ceremonySto
 
 		creation, sessionData, err := wa.BeginRegistration(user)
 		if err != nil {
-			log.Printf("register/begin: BeginRegistration %q: %v", req.ContactID, err)
+			log.Printf("register/begin: BeginRegistration %q: %v", contactID, err)
 			http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
 			return
 		}
 
 		// Stash session data; key = "register:<contactID>" for one-time take.
-		cs.put("register:"+req.ContactID, sessionData)
+		cs.put("register:"+contactID, sessionData)
 
-		// Return the options JSON to the browser.
+		// Return the options JSON alongside the contact_id (derived from the
+		// invite) so the client can pass it to /auth/register/finish.
 		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(creation); err != nil {
+		resp := map[string]interface{}{
+			"publicKey":  creation,
+			"contact_id": contactID,
+		}
+		if err := json.NewEncoder(w).Encode(resp); err != nil {
 			log.Printf("register/begin: encode options: %v", err)
 		}
 	}

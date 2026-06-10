@@ -166,6 +166,17 @@ func (s *Store) migrate() error {
 		// can be re-granted.
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_grants_active
 		 ON grants(principal_id, scope, environment) WHERE revoked_at IS NULL`,
+		// enrolment_invites stores short-lived admin-issued registration tokens.
+		// Each invite authorises exactly one passkey registration ceremony for
+		// the named contact_id. used_at is set when the invite is consumed.
+		`CREATE TABLE IF NOT EXISTS enrolment_invites (
+			token      TEXT PRIMARY KEY,
+			contact_id TEXT NOT NULL,
+			created_by TEXT NOT NULL,
+			created_at DATETIME NOT NULL,
+			expires_at DATETIME NOT NULL,
+			used_at    DATETIME
+		)`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {

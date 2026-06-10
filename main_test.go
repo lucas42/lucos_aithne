@@ -11,6 +11,7 @@ import (
 	"time"
 
 	gwebauthn "github.com/go-webauthn/webauthn/webauthn"
+	"github.com/google/uuid"
 	"lucos_aithne/store"
 	"lucos_aithne/token"
 )
@@ -124,6 +125,39 @@ func newAdminMux(s *store.Store) *http.ServeMux {
 	mux.HandleFunc("/admin/grants", requireAdminScope(s, testIssuer, handleGrants(s, testMainVocab)))
 	mux.HandleFunc("/admin/grants/", requireAdminScope(s, testIssuer, handleGrantByID(s)))
 	return mux
+}
+
+// newContactsServer returns a test HTTP server that simulates lucos_contacts.
+// contacts is a map of contact_id → exists (true = 200 OK, false = 404).
+func newContactsServer(t *testing.T, contacts map[string]bool) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Expect GET /agents/{contact_id}
+		id := strings.TrimPrefix(r.URL.Path, "/agents/")
+		if exists, ok := contacts[id]; ok && exists {
+			w.WriteHeader(http.StatusOK)
+		} else {
+			http.NotFound(w, r)
+		}
+	}))
+}
+
+// createValidInvite is a test helper that creates a principal and a valid
+// invite token in the given store, returning the token string.
+func createValidInvite(t *testing.T, s *store.Store, contactID string) string {
+	t.Helper()
+	// Create the principal (mirrors what handleAdminEnrolments does).
+	if _, err := s.CreatePrincipal(store.PrincipalClassHuman, contactID); err != nil {
+		// Ignore duplicate — principal may already exist.
+		if err != store.ErrDuplicate {
+			t.Fatalf("createValidInvite: CreatePrincipal: %v", err)
+		}
+	}
+	tok := uuid.New().String()
+	if _, err := s.CreateInvite(tok, contactID, "test-admin"); err != nil {
+		t.Fatalf("createValidInvite: CreateInvite: %v", err)
+	}
+	return tok
 }
 
 // --- parseScopesYAML tests ---
@@ -508,7 +542,7 @@ func TestServeStaticFile_RejectsPost(t *testing.T) {
 //   - Expired/missing ceremony session (begin not called, TTL exceeded)
 //   - handleRegisterBegin: returns valid PublicKeyCredentialCreationOptions
 
-func TestRegisterBegin_MissingContactID(t *testing.T) {
+func TestRegisterBegin_MissingInviteToken(t *testing.T) {
 	s, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatalf("open test store: %v", err)
@@ -517,14 +551,71 @@ func TestRegisterBegin_MissingContactID(t *testing.T) {
 	wa := newTestWebAuthn(t)
 	cs := newCeremonyStore()
 
+	// No invite_token → 401 Unauthorized (registration is invite-only).
 	body, _ := json.Marshal(map[string]string{})
 	req := httptest.NewRequest(http.MethodPost, "/auth/register/begin", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
 	handleRegisterBegin(s, wa, cs)(rr, req)
 
-	if rr.Code != http.StatusBadRequest {
-		t.Errorf("expected 400 for missing contact_id, got %d", rr.Code)
+	if rr.Code != http.StatusUnauthorized {
+		t.Errorf("expected 401 for missing invite_token, got %d", rr.Code)
+	}
+}
+
+func TestRegisterBegin_InvalidInviteToken(t *testing.T) {
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open test store: %v", err)
+	}
+	defer s.Close()
+	wa := newTestWebAuthn(t)
+	cs := newCeremonyStore()
+
+	body, _ := json.Marshal(map[string]string{"invite_token": "nonexistent-token"})
+	req := httptest.NewRequest(http.MethodPost, "/auth/register/begin", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	handleRegisterBegin(s, wa, cs)(rr, req)
+
+	if rr.Code != http.StatusUnauthorized {
+		t.Errorf("expected 401 for invalid invite_token, got %d", rr.Code)
+	}
+}
+
+func TestRegisterBegin_ExpiredInvite(t *testing.T) {
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open test store: %v", err)
+	}
+	defer s.Close()
+	wa := newTestWebAuthn(t)
+	cs := newCeremonyStore()
+
+	if _, err := s.CreatePrincipal(store.PrincipalClassHuman, "expired-contact"); err != nil {
+		t.Fatalf("CreatePrincipal: %v", err)
+	}
+
+	// Inject an already-expired invite directly into the DB via CreateInvite
+	// then simulate expiry by consuming it and re-inserting an expired one.
+	// Simplest: create an invite and check that a used one is rejected.
+	tok := uuid.New().String()
+	if _, err := s.CreateInvite(tok, "expired-contact", "test-admin"); err != nil {
+		t.Fatalf("CreateInvite: %v", err)
+	}
+	// Consume it to mark it used.
+	if err := s.ConsumeInvite(tok); err != nil {
+		t.Fatalf("ConsumeInvite: %v", err)
+	}
+
+	body, _ := json.Marshal(map[string]string{"invite_token": tok})
+	req := httptest.NewRequest(http.MethodPost, "/auth/register/begin", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	handleRegisterBegin(s, wa, cs)(rr, req)
+
+	if rr.Code != http.StatusUnauthorized {
+		t.Errorf("expected 401 for already-used invite_token, got %d", rr.Code)
 	}
 }
 
@@ -555,7 +646,10 @@ func TestRegisterBegin_ReturnsOptions(t *testing.T) {
 	wa := newTestWebAuthn(t)
 	cs := newCeremonyStore()
 
-	body, _ := json.Marshal(map[string]string{"contact_id": "alice", "label": "Test Key"})
+	// Create a valid invite (principal + invite token).
+	inviteToken := createValidInvite(t, s, "alice")
+
+	body, _ := json.Marshal(map[string]string{"invite_token": inviteToken, "label": "Test Key"})
 	req := httptest.NewRequest(http.MethodPost, "/auth/register/begin", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
@@ -571,9 +665,20 @@ func TestRegisterBegin_ReturnsOptions(t *testing.T) {
 	if _, ok := opts["publicKey"]; !ok {
 		t.Error("response missing publicKey field")
 	}
+	if contactID, _ := opts["contact_id"].(string); contactID != "alice" {
+		t.Errorf("response contact_id: got %q, want \"alice\"", contactID)
+	}
 	// Verify session was stored in the ceremony store.
 	if _, ok := cs.take("register:alice"); !ok {
 		t.Error("ceremony store should hold session data after begin")
+	}
+	// Verify the invite was consumed.
+	inv, err := s.GetInvite(inviteToken)
+	if err != nil {
+		t.Fatalf("GetInvite after begin: %v", err)
+	}
+	if inv.UsedAt == nil {
+		t.Error("invite should be marked used after register/begin")
 	}
 }
 
@@ -798,5 +903,346 @@ func TestCeremonyStore_OneTimeUse(t *testing.T) {
 	second, ok2 := cs.take("login:bob")
 	if ok2 || second != nil {
 		t.Error("second take should return nothing (session already consumed)")
+	}
+}
+
+// --- Admin enrolments endpoint tests ---
+
+func newAdminMuxWithEnrolments(s *store.Store, contacts *contactsClient) *http.ServeMux {
+	mux := newAdminMux(s)
+	mux.HandleFunc("/admin/enrolments", requireAdminScope(s, testIssuer, handleAdminEnrolments(s, contacts, testIssuer)))
+	return mux
+}
+
+func TestAdminEnrolments_RejectsNoToken(t *testing.T) {
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open test store: %v", err)
+	}
+	defer s.Close()
+	if _, err := s.GetOrCreateActiveSigningKey(); err != nil {
+		t.Fatalf("signing key: %v", err)
+	}
+
+	srv := newContactsServer(t, map[string]bool{"alice": true})
+	defer srv.Close()
+	contacts := newContactsClient(srv.URL, "test-key")
+
+	body, _ := json.Marshal(map[string]string{"contact_id": "alice"})
+	req := httptest.NewRequest(http.MethodPost, "/admin/enrolments", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	newAdminMuxWithEnrolments(s, contacts).ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusUnauthorized {
+		t.Errorf("expected 401 without auth token, got %d", rr.Code)
+	}
+}
+
+func TestAdminEnrolments_RejectsMissingScope(t *testing.T) {
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open test store: %v", err)
+	}
+	defer s.Close()
+	if _, err := s.GetOrCreateActiveSigningKey(); err != nil {
+		t.Fatalf("signing key: %v", err)
+	}
+
+	srv := newContactsServer(t, map[string]bool{"alice": true})
+	defer srv.Close()
+	contacts := newContactsClient(srv.URL, "test-key")
+
+	tok := mintBearerToken(t, s, []string{"render-ui"}) // no aithne:admin
+
+	body, _ := json.Marshal(map[string]string{"contact_id": "alice"})
+	req := httptest.NewRequest(http.MethodPost, "/admin/enrolments", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	newAdminMuxWithEnrolments(s, contacts).ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusForbidden {
+		t.Errorf("expected 403 without aithne:admin scope, got %d", rr.Code)
+	}
+}
+
+func TestAdminEnrolments_RejectsUnknownContact(t *testing.T) {
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open test store: %v", err)
+	}
+	defer s.Close()
+	if _, err := s.GetOrCreateActiveSigningKey(); err != nil {
+		t.Fatalf("signing key: %v", err)
+	}
+
+	// contacts server returns 404 for "ghost"
+	srv := newContactsServer(t, map[string]bool{})
+	defer srv.Close()
+	contacts := newContactsClient(srv.URL, "test-key")
+
+	tok := mintBearerToken(t, s, []string{"aithne:admin"})
+
+	body, _ := json.Marshal(map[string]string{"contact_id": "ghost"})
+	req := httptest.NewRequest(http.MethodPost, "/admin/enrolments", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	newAdminMuxWithEnrolments(s, contacts).ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusUnprocessableEntity {
+		t.Errorf("expected 422 for unknown contact, got %d", rr.Code)
+	}
+}
+
+func TestAdminEnrolments_CreatesInvite(t *testing.T) {
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open test store: %v", err)
+	}
+	defer s.Close()
+	if _, err := s.GetOrCreateActiveSigningKey(); err != nil {
+		t.Fatalf("signing key: %v", err)
+	}
+
+	srv := newContactsServer(t, map[string]bool{"alice": true})
+	defer srv.Close()
+	contacts := newContactsClient(srv.URL, "test-key")
+
+	tok := mintBearerToken(t, s, []string{"aithne:admin"})
+
+	body, _ := json.Marshal(map[string]string{"contact_id": "alice"})
+	req := httptest.NewRequest(http.MethodPost, "/admin/enrolments", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	newAdminMuxWithEnrolments(s, contacts).ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d\n%s", rr.Code, rr.Body.String())
+	}
+	var resp map[string]any
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	invToken, _ := resp["token"].(string)
+	if invToken == "" {
+		t.Error("response missing token field")
+	}
+	inviteURL, _ := resp["invite_url"].(string)
+	if !strings.Contains(inviteURL, "/enrol?token="+invToken) {
+		t.Errorf("invite_url should contain /enrol?token=<token>, got %q", inviteURL)
+	}
+	if _, ok := resp["expires_at"]; !ok {
+		t.Error("response missing expires_at field")
+	}
+
+	// Verify the principal was created.
+	p, err := s.GetPrincipalByExternalID(store.PrincipalClassHuman, "alice")
+	if err != nil {
+		t.Fatalf("principal not found after enrolment invite: %v", err)
+	}
+	if p.ExternalID != "alice" {
+		t.Errorf("principal external_id: got %q, want alice", p.ExternalID)
+	}
+
+	// Verify the invite was stored and is valid.
+	inv, err := s.GetInvite(invToken)
+	if err != nil {
+		t.Fatalf("GetInvite: %v", err)
+	}
+	if inv.ContactID != "alice" {
+		t.Errorf("invite contact_id: got %q, want alice", inv.ContactID)
+	}
+	if !inv.IsValid(time.Now()) {
+		t.Error("newly created invite should be valid")
+	}
+}
+
+func TestAdminEnrolments_RejectsMissingContactID(t *testing.T) {
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open test store: %v", err)
+	}
+	defer s.Close()
+	if _, err := s.GetOrCreateActiveSigningKey(); err != nil {
+		t.Fatalf("signing key: %v", err)
+	}
+
+	srv := newContactsServer(t, map[string]bool{})
+	defer srv.Close()
+	contacts := newContactsClient(srv.URL, "test-key")
+
+	tok := mintBearerToken(t, s, []string{"aithne:admin"})
+
+	body, _ := json.Marshal(map[string]string{})
+	req := httptest.NewRequest(http.MethodPost, "/admin/enrolments", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	newAdminMuxWithEnrolments(s, contacts).ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for missing contact_id, got %d", rr.Code)
+	}
+}
+
+// --- Enrol page handler tests ---
+
+func TestEnrolPage_ValidToken(t *testing.T) {
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open test store: %v", err)
+	}
+	defer s.Close()
+
+	inviteToken := createValidInvite(t, s, "alice")
+
+	req := httptest.NewRequest(http.MethodGet, "/enrol?token="+inviteToken, nil)
+	rr := httptest.NewRecorder()
+	handleEnrolPage(s)(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Errorf("expected 200 for valid token, got %d\n%s", rr.Code, rr.Body.String())
+	}
+	if ct := rr.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Errorf("Content-Type: got %q, want text/html", ct)
+	}
+}
+
+func TestEnrolPage_MissingToken(t *testing.T) {
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open test store: %v", err)
+	}
+	defer s.Close()
+
+	req := httptest.NewRequest(http.MethodGet, "/enrol", nil)
+	rr := httptest.NewRecorder()
+	handleEnrolPage(s)(rr, req)
+
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for missing token, got %d", rr.Code)
+	}
+}
+
+func TestEnrolPage_InvalidToken(t *testing.T) {
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open test store: %v", err)
+	}
+	defer s.Close()
+
+	req := httptest.NewRequest(http.MethodGet, "/enrol?token=nonexistent-token", nil)
+	rr := httptest.NewRecorder()
+	handleEnrolPage(s)(rr, req)
+
+	if rr.Code != http.StatusNotFound {
+		t.Errorf("expected 404 for nonexistent token, got %d", rr.Code)
+	}
+}
+
+func TestEnrolPage_UsedToken(t *testing.T) {
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open test store: %v", err)
+	}
+	defer s.Close()
+
+	inviteToken := createValidInvite(t, s, "bob")
+	if err := s.ConsumeInvite(inviteToken); err != nil {
+		t.Fatalf("ConsumeInvite: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/enrol?token="+inviteToken, nil)
+	rr := httptest.NewRecorder()
+	handleEnrolPage(s)(rr, req)
+
+	if rr.Code != http.StatusGone {
+		t.Errorf("expected 410 for used token, got %d", rr.Code)
+	}
+}
+
+func TestEnrolPage_RejectsPost(t *testing.T) {
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open test store: %v", err)
+	}
+	defer s.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/enrol?token=any", nil)
+	rr := httptest.NewRecorder()
+	handleEnrolPage(s)(rr, req)
+
+	if rr.Code != http.StatusMethodNotAllowed {
+		t.Errorf("expected 405 for POST /enrol, got %d", rr.Code)
+	}
+}
+
+// --- EnrolmentInvite store tests ---
+
+func TestStoreCreateAndGetInvite(t *testing.T) {
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open test store: %v", err)
+	}
+	defer s.Close()
+
+	tok := uuid.New().String()
+	inv, err := s.CreateInvite(tok, "charlie", "test-admin")
+	if err != nil {
+		t.Fatalf("CreateInvite: %v", err)
+	}
+	if inv.Token != tok || inv.ContactID != "charlie" || inv.CreatedBy != "test-admin" {
+		t.Errorf("CreateInvite fields: %+v", inv)
+	}
+	if inv.UsedAt != nil {
+		t.Error("new invite should not be marked used")
+	}
+	if !inv.IsValid(time.Now()) {
+		t.Error("new invite should be valid")
+	}
+
+	// Round-trip via GetInvite.
+	got, err := s.GetInvite(tok)
+	if err != nil {
+		t.Fatalf("GetInvite: %v", err)
+	}
+	if got.ContactID != "charlie" {
+		t.Errorf("GetInvite contact_id: got %q, want charlie", got.ContactID)
+	}
+}
+
+func TestStoreConsumeInvite(t *testing.T) {
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open test store: %v", err)
+	}
+	defer s.Close()
+
+	tok := uuid.New().String()
+	if _, err := s.CreateInvite(tok, "diana", "admin"); err != nil {
+		t.Fatalf("CreateInvite: %v", err)
+	}
+
+	if err := s.ConsumeInvite(tok); err != nil {
+		t.Fatalf("ConsumeInvite: %v", err)
+	}
+
+	inv, err := s.GetInvite(tok)
+	if err != nil {
+		t.Fatalf("GetInvite after consume: %v", err)
+	}
+	if inv.UsedAt == nil {
+		t.Error("invite should have used_at set after ConsumeInvite")
+	}
+	if inv.IsValid(time.Now()) {
+		t.Error("consumed invite should not be valid")
+	}
+
+	// Second consume should return ErrInviteUsed.
+	if err := s.ConsumeInvite(tok); err != store.ErrInviteUsed {
+		t.Errorf("second ConsumeInvite: expected ErrInviteUsed, got %v", err)
 	}
 }

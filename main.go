@@ -462,10 +462,17 @@ func main() {
 	log.Printf("Signing key initialised")
 
 	// Bootstrap admin if BOOTSTRAP_ADMIN_CONTACT_ID is set.
-	// This is a development convenience until the proper enrolment flow (lucos_aithne#10).
+	// This is a development convenience for the first admin principal — enrolment
+	// invites require an existing admin, so the bootstrap is how the first admin
+	// is provisioned (for the initial setup, not recurring use).
 	if adminContactID := os.Getenv("BOOTSTRAP_ADMIN_CONTACT_ID"); adminContactID != "" {
 		bootstrapAdmin(s, adminContactID, environment, vocab)
 	}
+
+	// Contacts client for verifying invite recipients exist in lucos_contacts.
+	contactsOrigin := getEnvRequired("LUCOS_CONTACTS_ORIGIN")
+	contactsKey := getEnvRequired("KEY_LUCOS_CONTACTS")
+	contacts := newContactsClient(contactsOrigin, contactsKey)
 
 	// Initialise the WebAuthn relying party.
 	// RP ID = l42.eu (registrable parent domain per ADR-0001 §2): passkeys
@@ -500,6 +507,12 @@ func main() {
 	// Admin grant-management surface (all gated on aithne:admin scope).
 	mux.HandleFunc("/admin/grants", requireAdminScope(s, issuer, handleGrants(s, vocab)))
 	mux.HandleFunc("/admin/grants/", requireAdminScope(s, issuer, handleGrantByID(s)))
+
+	// Admin enrolment invites (gated on aithne:admin scope).
+	mux.HandleFunc("/admin/enrolments", requireAdminScope(s, issuer, handleAdminEnrolments(s, contacts, issuer)))
+
+	// Gated enrolment page — validates invite token before serving the HTML.
+	mux.HandleFunc("/enrol", handleEnrolPage(s))
 
 	addr := fmt.Sprintf(":%s", port)
 	log.Printf("Starting lucos_aithne — system=%s, environment=%s, listening on %s", system, environment, addr)
