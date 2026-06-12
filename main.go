@@ -476,16 +476,16 @@ func handleRotateSigningKey(s *store.Store) http.HandlerFunc {
 // without an Authorization header). It must be wrapped by requireAdminScopeFromCookie.
 // Contact ID lookup and grant listing are server-rendered; grant creation and revocation
 // are performed by the embedded JavaScript using the session token for AJAX auth.
-func adminGrantsPage(s *store.Store, vocab *store.Vocabulary, defaultEnv string) http.HandlerFunc {
-	tmpl := template.Must(template.ParseFS(templateFS, "templates/admin_grants.html"))
+func adminGrantsPage(s *store.Store, vocab *store.Vocabulary, defaultEnv string, contacts *contactsClient) http.HandlerFunc {
+	tmpl := template.Must(template.ParseFS(templateFS, “templates/admin_grants.html”))
 	scopes := vocab.All()
 	return func(w http.ResponseWriter, r *http.Request) {
 		// handleGrants only routes GET (no-Bearer) requests here, so a non-GET
 		// cannot arrive in practice. The guard is removed to avoid dead code.
 		nonce, err := applyPageCSP(w)
 		if err != nil {
-			log.Printf("adminGrantsPage: generate nonce: %v", err)
-			http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
+			log.Printf(“adminGrantsPage: generate nonce: %v”, err)
+			http.Error(w, “500 Internal Server Error”, http.StatusInternalServerError)
 			return
 		}
 		sessionToken, _ := r.Context().Value(rawTokenContextKey).(string)
@@ -495,22 +495,30 @@ func adminGrantsPage(s *store.Store, vocab *store.Vocabulary, defaultEnv string)
 			Scopes:             scopes,
 			DefaultEnvironment: defaultEnv,
 		}
-		contactID := r.URL.Query().Get("contact_id")
-		if contactID != "" {
+		contactID := r.URL.Query().Get(“contact_id”)
+		if contactID != “” {
 			data.ContactID = contactID
-			envFilter := r.URL.Query().Get("environment")
+			envFilter := r.URL.Query().Get(“environment”)
 			p, perr := s.GetPrincipalByExternalID(store.PrincipalClassHuman, contactID)
 			if errors.Is(perr, store.ErrNotFound) {
-				data.LookupError = "No principal found for contact ID “" + contactID + "”."
+				data.LookupError = “No principal found for contact ID “” + contactID + “”.”
 			} else if perr != nil {
-				log.Printf("adminGrantsPage: lookup principal %q: %v", contactID, perr)
-				data.LookupError = "Could not look up principal. Try again."
+				log.Printf(“adminGrantsPage: lookup principal %q: %v”, contactID, perr)
+				data.LookupError = “Could not look up principal. Try again.”
 			} else {
 				data.PrincipalID = p.ID
+				// Fetch display name from lucos_contacts so the admin sees who they've looked up.
+				// Non-fatal: fall back to the contact ID if the lookup fails.
+				if info, cerr := contacts.Get(contactID); cerr == nil {
+					data.ContactDisplayName = info.DisplayName
+				} else {
+					log.Printf(“adminGrantsPage: contacts lookup %q: %v — using contact ID as display name fallback”, contactID, cerr)
+					data.ContactDisplayName = contactID
+				}
 				grants, gerr := s.ListGrants(p.ID, envFilter, true)
 				if gerr != nil {
-					log.Printf("adminGrantsPage: list grants for principal %q: %v", p.ID, gerr)
-					data.LookupError = "Could not load grants. Try again."
+					log.Printf(“adminGrantsPage: list grants for principal %q: %v”, p.ID, gerr)
+					data.LookupError = “Could not load grants. Try again.”
 				} else {
 					data.Grants = make([]grantJSON, 0, len(grants))
 					for _, g := range grants {
@@ -520,7 +528,7 @@ func adminGrantsPage(s *store.Store, vocab *store.Vocabulary, defaultEnv string)
 			}
 		}
 		if err := tmpl.Execute(w, data); err != nil {
-			log.Printf("adminGrantsPage: render: %v", err)
+			log.Printf(“adminGrantsPage: render: %v”, err)
 		}
 	}
 }
@@ -535,8 +543,8 @@ func adminGrantsPage(s *store.Store, vocab *store.Vocabulary, defaultEnv string)
 // This content-negotiation approach keeps the grants UI at the natural URL
 // without adding a separate route, and is safe because browser-initiated GETs
 // never carry an Authorization header.
-func handleGrants(s *store.Store, vocab *store.Vocabulary, issuer, environment string) http.HandlerFunc {
-	htmlPage := requireAdminScopeFromCookie(s, issuer, adminGrantsPage(s, vocab, environment))
+func handleGrants(s *store.Store, vocab *store.Vocabulary, issuer, environment string, contacts *contactsClient) http.HandlerFunc {
+	htmlPage := requireAdminScopeFromCookie(s, issuer, adminGrantsPage(s, vocab, environment, contacts))
 	jsonList := requireAdminScope(s, issuer, listGrants(s))
 	jsonCreate := requireAdminScope(s, issuer, createGrant(s, vocab))
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -723,14 +731,15 @@ type homePageData struct {
 
 // adminGrantsPageData holds the per-request data for templates/admin_grants.html.
 type adminGrantsPageData struct {
-	Nonce              string
-	SessionToken       string   // raw JWT — embedded for AJAX calls (HttpOnly cookie inaccessible to JS)
-	Scopes             []string // sorted vocabulary for the scope <select>
-	DefaultEnvironment string   // pre-fills the environment field
-	ContactID          string   // what the admin searched for
-	PrincipalID        string   // resolved UUID, empty when not yet looked up or not found
-	Grants             []grantJSON
-	LookupError        string // e.g. "contact not found"
+	Nonce               string
+	SessionToken        string   // raw JWT — embedded for AJAX calls (HttpOnly cookie inaccessible to JS)
+	Scopes              []string // sorted vocabulary for the scope <select>
+	DefaultEnvironment  string   // pre-fills the environment field
+	ContactID           string   // what the admin searched for
+	ContactDisplayName  string   // display name from lucos_contacts; falls back to ContactID on error
+	PrincipalID         string   // resolved UUID, empty when not yet looked up or not found
+	Grants              []grantJSON
+	LookupError         string // e.g. "contact not found"
 }
 
 // handleHomePage serves GET / — the homepage.
@@ -1007,7 +1016,7 @@ func main() {
 	mux.HandleFunc("/oauth2/userinfo", handleUserinfo(s, issuer, contacts))
 
 	// Admin enrolment surface (all gated on aithne:admin scope).
-	mux.HandleFunc("/admin/grants", handleGrants(s, vocab, issuer, environment))
+	mux.HandleFunc("/admin/grants", handleGrants(s, vocab, issuer, environment, contacts))
 	mux.HandleFunc("/admin/grants/", requireAdminScope(s, issuer, handleGrantByID(s)))
 	mux.HandleFunc("/admin/enrol", requireAdminScopeFromCookie(s, issuer, handleAdminEnrolPage()))
 	mux.HandleFunc("/admin/invites", requireAdminScope(s, issuer, handleAdminInvites(s, contacts, issuer)))

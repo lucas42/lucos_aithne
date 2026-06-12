@@ -206,8 +206,9 @@ type createInviteRequest struct {
 
 // createInviteResponse is returned on success.
 type createInviteResponse struct {
-	InviteURL string `json:"invite_url"`
-	ExpiresAt string `json:"expires_at"`
+	InviteURL   string `json:"invite_url"`
+	ExpiresAt   string `json:"expires_at"`
+	DisplayName string `json:"display_name"` // from lucos_contacts; used by the admin UI to confirm the right person
 }
 
 // handleAdminInvites handles POST /admin/invites.
