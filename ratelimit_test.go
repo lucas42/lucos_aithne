@@ -200,7 +200,7 @@ func TestRateLimit_TokenEndpoint_429OnBreach(t *testing.T) {
 	}
 }
 
-func TestRateLimit_TokenEndpoint_KeyIsClientID(t *testing.T) {
+func TestRateLimit_TokenEndpoint_KeyIsSourceAndClientID(t *testing.T) {
 	s := newTestStoreForRL(t)
 	// Limit of 1 per key.
 	limiter := newKeyedLimiter(1, time.Minute)
@@ -227,6 +227,12 @@ func TestRateLimit_TokenEndpoint_KeyIsClientID(t *testing.T) {
 	rr = makeRequest("client-B", "10.0.0.1")
 	if rr.Code == http.StatusTooManyRequests {
 		t.Errorf("client-B: expected not-429 (different client_id), got 429")
+	}
+
+	// Exhausting a client_id from one address doesn't lock it out from another.
+	rr = makeRequest("client-A", "10.0.0.2")
+	if rr.Code == http.StatusTooManyRequests {
+		t.Errorf("client-A from another IP: expected not-429, got 429")
 	}
 }
 

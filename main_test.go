@@ -2230,52 +2230,35 @@ func TestStore_ReplaceWebAuthnCredentialAndConsumeInvite_AtomicWipe(t *testing.T
 	}
 }
 
-func TestLoginBegin_GhostPrincipal(t *testing.T) {
+// Whoever is named, known or not, begin answers as if nobody was.
+func TestLoginBegin_ContactIDIgnored(t *testing.T) {
 	s, err := store.Open(":memory:", testMainKEK)
 	if err != nil {
 		t.Fatalf("open test store: %v", err)
 	}
 	defer s.Close()
 	wa := newTestWebAuthn(t)
-	cs := newCeremonyStore()
 
-	// Principal does not exist at all.
-	body, _ := json.Marshal(map[string]string{"contact_id": "ghost"})
-	req := httptest.NewRequest(http.MethodPost, "/auth/login/begin", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rr := httptest.NewRecorder()
-	handleLoginBegin(s, wa, cs, noopLimiter())(rr, req)
-
-	// Security rule #3: ghost principals and no-credentials are both 404 to
-	// prevent contact-ID enumeration.
-	if rr.Code != http.StatusNotFound {
-		t.Errorf("expected 404 for ghost principal, got %d", rr.Code)
-	}
-}
-
-func TestLoginBegin_PrincipalWithNoCredentials(t *testing.T) {
-	s, err := store.Open(":memory:", testMainKEK)
+	p, err := s.CreatePrincipal(store.PrincipalClassHuman, "has-creds")
 	if err != nil {
-		t.Fatalf("open test store: %v", err)
-	}
-	defer s.Close()
-	wa := newTestWebAuthn(t)
-	cs := newCeremonyStore()
-
-	// Principal exists but has no WebAuthn credentials registered.
-	if _, err := s.CreatePrincipal(store.PrincipalClassHuman, "no-creds"); err != nil {
 		t.Fatalf("CreatePrincipal: %v", err)
 	}
+	if _, err := s.CreateCredential(p.ID, store.CredentialTypeWebAuthn, []byte(`{"id":"aWQ","publicKey":"a2V5"}`), "key"); err != nil {
+		t.Fatalf("CreateCredential: %v", err)
+	}
 
-	body, _ := json.Marshal(map[string]string{"contact_id": "no-creds"})
-	req := httptest.NewRequest(http.MethodPost, "/auth/login/begin", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rr := httptest.NewRecorder()
-	handleLoginBegin(s, wa, cs, noopLimiter())(rr, req)
+	for _, contactID := range []string{"has-creds", "ghost"} {
+		body, _ := json.Marshal(map[string]string{"contact_id": contactID})
+		req := httptest.NewRequest(http.MethodPost, "/auth/login/begin", bytes.NewReader(body))
+		rr := httptest.NewRecorder()
+		handleLoginBegin(s, wa, newCeremonyStore(), noopLimiter())(rr, req)
 
-	// Security rule #3: same 404 whether principal is missing or has no creds.
-	if rr.Code != http.StatusNotFound {
-		t.Errorf("expected 404 for principal with no credentials, got %d", rr.Code)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s: expected 200, got %d", contactID, rr.Code)
+		}
+		if strings.Contains(rr.Body.String(), "allowCredentials") {
+			t.Errorf("%s: response lists credentials: %s", contactID, rr.Body.String())
+		}
 	}
 }
 

@@ -8,16 +8,11 @@ package main
 //   POST /auth/login/begin      — returns PublicKeyCredentialRequestOptions
 //   POST /auth/login/finish     — verifies + mints session JWT, sets cookie
 //
-// The login endpoints support two flows:
-//
-//  1. Explicit: contact_id is provided. The server loads the principal's
-//     credentials and returns allowCredentials=[(those IDs)].
-//
-//  2. Discoverable (conditional mediation): contact_id is empty. The server
-//     calls BeginDiscoverableLogin (allowCredentials=[]) and returns an
-//     aithne_session token alongside publicKey. The client passes this token as
-//     ?session=<id> on finish; the server uses the assertion's userHandle to
-//     identify the principal without a contact_id.
+// Login is discoverable only (conditional mediation): begin returns
+// allowCredentials=[] with an aithne_session token, which the client passes as
+// ?session=<id> on finish; the assertion's userHandle identifies the principal.
+// Nobody is named before authenticating, so the response can't reveal who has a
+// passkey.
 //
 // See ADR-0001 §2 for the design: RP ID = l42.eu (registrable parent so the
 // login origin can move freely within the domain without invalidating passkeys).
@@ -27,8 +22,6 @@ package main
 //      stored count (and stored count is non-zero). The library sets
 //      Credential.Authenticator.CloneWarning = true in this case; we check it.
 //   2. Credential BLOB validation: required fields checked before CreateCredential.
-//   3. Ghost-principal: GetPrincipalByExternalID called before login/begin to
-//      distinguish "no credentials" from "principal not found".
 
 import (
 	"encoding/json"
@@ -39,8 +32,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	gwebauthn "github.com/go-webauthn/webauthn/webauthn"
+	"github.com/google/uuid"
 	"lucos_aithne/store"
 	"lucos_aithne/token"
 )
@@ -246,10 +239,6 @@ func loadWebAuthnUserByPrincipal(s *store.Store, p *store.Principal) (*webAuthnU
 
 // --- Authentication ceremony ---
 
-type loginBeginRequest struct {
-	ContactID string `json:"contact_id"`
-}
-
 func handleLoginBegin(s *store.Store, wa *gwebauthn.WebAuthn, cs *ceremonyStore, ceremonyLimiter *keyedLimiter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -267,82 +256,34 @@ func handleLoginBegin(s *store.Store, wa *gwebauthn.WebAuthn, cs *ceremonyStore,
 			return
 		}
 
-		var req loginBeginRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "400 Bad Request — invalid JSON", http.StatusBadRequest)
-			return
-		}
-
 		w.Header().Set("Content-Type", "application/json")
 
-		if req.ContactID == "" {
-			// Discoverable login (conditional mediation): no contact_id supplied.
-			// The browser will offer any registered passkey for the RP ID.
-			// We return an aithne_session token alongside publicKey; the client
-			// must pass it as ?session=<token> on the finish request so we can
-			// match the session data without a contact_id.
-			assertion, sessionData, err := wa.BeginDiscoverableLogin()
-			if err != nil {
-				reqLogger(r).Printf("login/begin: BeginDiscoverableLogin: %v", err)
-				http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
-				return
-			}
-			sessionID := uuid.New().String()
-			cs.put("login:disco:"+sessionID, sessionData)
-
-			// Embed the session ID into the response alongside the standard
-			// publicKey field so the JS can echo it back on finish.
-			assertionJSON, err := json.Marshal(assertion)
-			if err != nil {
-				reqLogger(r).Printf("login/begin: marshal discoverable assertion: %v", err)
-				http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
-				return
-			}
-			var respMap map[string]json.RawMessage
-			if err := json.Unmarshal(assertionJSON, &respMap); err != nil {
-				reqLogger(r).Printf("login/begin: unmarshal discoverable assertion: %v", err)
-				http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
-				return
-			}
-			sessionIDJSON, _ := json.Marshal(sessionID) // uuid.New().String() is always valid JSON
-			respMap["aithne_session"] = sessionIDJSON
-			if err := json.NewEncoder(w).Encode(respMap); err != nil {
-				reqLogger(r).Printf("login/begin: encode discoverable options: %v", err)
-			}
-			return
-		}
-
-		// Explicit login: contact_id is provided.
-		// Distinguish ghost-principal from no-credentials (security rule #3).
-		// Both cases return the same client-facing 404 to prevent enumeration;
-		// the distinction is logged server-side.
-		user, err := loadWebAuthnUser(s, req.ContactID)
-		if errors.Is(err, store.ErrNotFound) {
-			reqLogger(r).Printf("login/begin: principal not found for contact %q", req.ContactID)
-			http.Error(w, "404 Not Found — no passkey registered for this contact ID", http.StatusNotFound)
-			return
-		}
+		assertion, sessionData, err := wa.BeginDiscoverableLogin()
 		if err != nil {
-			reqLogger(r).Printf("login/begin: load user %q: %v", req.ContactID, err)
+			reqLogger(r).Printf("login/begin: BeginDiscoverableLogin: %v", err)
 			http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
 			return
 		}
-		if len(user.credentials) == 0 {
-			reqLogger(r).Printf("login/begin: principal exists but has no credentials for contact %q", req.ContactID)
-			http.Error(w, "404 Not Found — no passkey registered for this contact ID", http.StatusNotFound)
-			return
-		}
+		sessionID := uuid.New().String()
+		cs.put("login:disco:"+sessionID, sessionData)
 
-		assertion, sessionData, err := wa.BeginLogin(user)
+		// Embed the session ID into the response alongside the standard
+		// publicKey field so the JS can echo it back on finish.
+		assertionJSON, err := json.Marshal(assertion)
 		if err != nil {
-			reqLogger(r).Printf("login/begin: BeginLogin %q: %v", req.ContactID, err)
+			reqLogger(r).Printf("login/begin: marshal discoverable assertion: %v", err)
 			http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
 			return
 		}
-
-		cs.put("login:"+req.ContactID, sessionData)
-
-		if err := json.NewEncoder(w).Encode(assertion); err != nil {
+		var respMap map[string]json.RawMessage
+		if err := json.Unmarshal(assertionJSON, &respMap); err != nil {
+			reqLogger(r).Printf("login/begin: unmarshal discoverable assertion: %v", err)
+			http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
+			return
+		}
+		sessionIDJSON, _ := json.Marshal(sessionID) // uuid.New().String() is always valid JSON
+		respMap["aithne_session"] = sessionIDJSON
+		if err := json.NewEncoder(w).Encode(respMap); err != nil {
 			reqLogger(r).Printf("login/begin: encode options: %v", err)
 		}
 	}
@@ -355,96 +296,63 @@ func handleLoginFinish(s *store.Store, wa *gwebauthn.WebAuthn, cs *ceremonyStore
 			return
 		}
 
-		contactID := r.URL.Query().Get("contact_id")
 		sessionID := r.URL.Query().Get("session")
-
-		if contactID == "" && sessionID == "" {
-			http.Error(w, "400 Bad Request — contact_id or session query param required", http.StatusBadRequest)
+		if sessionID == "" {
+			http.Error(w, "400 Bad Request — session query param required", http.StatusBadRequest)
 			return
 		}
 
 		var user *webAuthnUser
-		var sessionData *gwebauthn.SessionData
 		var updatedCred *gwebauthn.Credential
 
-		if sessionID != "" {
-			// Discoverable login path: look up session by token, then identify
-			// the principal from the assertion's userHandle after verification.
-			var ok bool
-			sessionData, ok = cs.take("login:disco:" + sessionID)
-			if !ok {
-				http.Error(w, "400 Bad Request — no pending authentication (expired or not started)", http.StatusBadRequest)
-				return
-			}
+		// Look up the session by token, then identify
+		// the principal from the assertion's userHandle after verification.
+		sessionData, ok := cs.take("login:disco:" + sessionID)
+		if !ok {
+			http.Error(w, "400 Bad Request — no pending authentication (expired or not started)", http.StatusBadRequest)
+			return
+		}
 
-			// Build a DiscoverableUserHandler that resolves the principal from
-			// the userHandle embedded in the assertion (set as principal ID at
-			// registration time via webAuthnUser.WebAuthnID()).
-			var handlerErr error
-			handler := func(rawID, userHandle []byte) (gwebauthn.User, error) {
-				principalID := string(userHandle)
-				p, err := s.GetPrincipalByID(principalID)
-				if err != nil {
-					handlerErr = err
-					return nil, err
-				}
-				u, err := loadWebAuthnUserByPrincipal(s, p)
-				if err != nil {
-					handlerErr = err
-					return nil, err
-				}
-				user = u
-				return u, nil
-			}
-
-			var err error
-			updatedCred, err = wa.FinishDiscoverableLogin(handler, *sessionData, r)
+		// Build a DiscoverableUserHandler that resolves the principal from
+		// the userHandle embedded in the assertion (set as principal ID at
+		// registration time via webAuthnUser.WebAuthnID()).
+		var handlerErr error
+		handler := func(rawID, userHandle []byte) (gwebauthn.User, error) {
+			principalID := string(userHandle)
+			p, err := s.GetPrincipalByID(principalID)
 			if err != nil {
-				if handlerErr != nil {
-					if errors.Is(handlerErr, store.ErrNotFound) {
-						http.Error(w, "404 Not Found — principal not found", http.StatusNotFound)
-					} else {
-						reqLogger(r).Printf("login/finish: discoverable user lookup: %v", handlerErr)
-						http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
-					}
+				handlerErr = err
+				return nil, err
+			}
+			u, err := loadWebAuthnUserByPrincipal(s, p)
+			if err != nil {
+				handlerErr = err
+				return nil, err
+			}
+			user = u
+			return u, nil
+		}
+
+		var err error
+		updatedCred, err = wa.FinishDiscoverableLogin(handler, *sessionData, r)
+		if err != nil {
+			if handlerErr != nil {
+				if errors.Is(handlerErr, store.ErrNotFound) {
+					http.Error(w, "404 Not Found — principal not found", http.StatusNotFound)
 				} else {
-					reqLogger(r).Printf("login/finish: FinishDiscoverableLogin: %v", err)
-					http.Error(w, "401 Unauthorized — authentication failed", http.StatusUnauthorized)
+					reqLogger(r).Printf("login/finish: discoverable user lookup: %v", handlerErr)
+					http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
 				}
-				return
-			}
-			if user == nil {
-				// Handler was not called — malformed assertion; library should have errored but be safe.
-				http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
-				return
-			}
-		} else {
-			// Explicit login path: principal identified by contact_id.
-			var ok bool
-			sessionData, ok = cs.take("login:" + contactID)
-			if !ok {
-				http.Error(w, "400 Bad Request — no pending authentication (expired or not started)", http.StatusBadRequest)
-				return
-			}
-
-			var err error
-			user, err = loadWebAuthnUser(s, contactID)
-			if errors.Is(err, store.ErrNotFound) {
-				http.Error(w, "404 Not Found — principal not found", http.StatusNotFound)
-				return
-			}
-			if err != nil {
-				reqLogger(r).Printf("login/finish: load user %q: %v", contactID, err)
-				http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
-				return
-			}
-
-			updatedCred, err = wa.FinishLogin(user, *sessionData, r)
-			if err != nil {
-				reqLogger(r).Printf("login/finish: FinishLogin %q: %v", contactID, err)
+			} else {
+				reqLogger(r).Printf("login/finish: FinishDiscoverableLogin: %v", err)
 				http.Error(w, "401 Unauthorized — authentication failed", http.StatusUnauthorized)
-				return
 			}
+			return
+		}
+		if user == nil {
+			// Handler was not called — malformed assertion; library should have errored but be safe.
+			http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
+			return
 		}
 
 		// Sign-count replay protection (FIDO2 §6.1.3, security rule #1).
