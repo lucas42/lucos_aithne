@@ -14,12 +14,15 @@ import (
 //
 // Everything else is rejected to prevent open-redirect attacks:
 //   - protocol-relative URLs ("//evil.com")            — rejected: host present, no scheme
-//   - backslash paths ("\\/evil.com")                  — rejected: browsers normalise \ to /
+//   - anything containing a backslash                  — rejected: browsers normalise \ to /
+//   - schemes without a host ("http:/evil.com")        — rejected: browsers supply one
 //   - non-http(s) schemes ("javascript:alert(1)")      — rejected: scheme check
 //   - external domains ("https://evil.com")            — rejected: hostname check
 //   - empty string                                     — rejected: nothing to redirect to
 func isAllowedRedirect(next, environment string) bool {
-	if next == "" {
+	// Browsers treat "\\" as "/" in http(s) URLs, but url.Parse doesn't, so the
+	// two would disagree about where such a target points.
+	if next == "" || strings.Contains(next, `\`) {
 		return false
 	}
 	u, err := url.Parse(next)
@@ -33,12 +36,12 @@ func isAllowedRedirect(next, environment string) bool {
 		return false
 	}
 
-	// Bare path — same-origin, always safe.
-	// Reject empty paths, double-slash paths ("//something" which browsers treat
-	// as protocol-relative), and backslash paths ("\\/evil.com" which the WHATWG
-	// URL standard normalises to "//evil.com" — a protocol-relative open redirect).
+	// Bare path — same-origin. It has to start with exactly one slash: with a
+	// scheme but no host ("http:/evil.com"), or with anything a browser strips
+	// before the slashes, the browser may go somewhere else.
 	if u.Host == "" {
-		return u.Path != "" && !strings.HasPrefix(u.Path, "//") && !strings.HasPrefix(u.Path, "\\")
+		return u.Scheme == "" && strings.HasPrefix(next, "/") && !strings.HasPrefix(next, "//") &&
+			!strings.HasPrefix(u.Path, "//") && !strings.HasPrefix(u.Path, `/\`)
 	}
 
 	// Absolute URL: require http or https scheme.
