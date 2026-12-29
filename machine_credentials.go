@@ -151,14 +151,9 @@ func handleClientCredentialsGrant(s *store.Store, issuer, environment string, to
 		return
 	}
 
-	// Per-client-ID rate limiting applied before any credential lookup, so
-	// repeated failures from the same client don't trigger full DB work.
-	// Fall back to IP when client_id is absent (already caught above, but guard
-	// here in case this function is called via a future path without that check).
-	limitKey := clientID
-	if limitKey == "" {
-		limitKey = clientIP(r)
-	}
+	// Rate limiting applied before any credential lookup, so repeated failures
+	// don't trigger full DB work.
+	limitKey := tokenLimitKey(r, clientID)
 	if ok, count := tokenLimiter.Allow(limitKey); !ok {
 		reqLogger(r).Printf("rate limit exceeded: %s client_id=%q count=%d window=%s", r.URL.Path, clientID, count, tokenEndpointWindow)
 		retryAfter := fmt.Sprintf("%d", int(tokenEndpointWindow.Seconds()))

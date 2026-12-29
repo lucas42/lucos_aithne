@@ -3,7 +3,7 @@ package main
 // ratelimit.go — per-key fixed-window rate limiter for authentication endpoints.
 //
 // Implements a concurrent-safe keyedLimiter used to rate-limit:
-//   - POST /oauth2/token  by client_id  (tokenEndpointLimit   req/window)
+//   - POST /oauth2/token  by source IP and client_id(tokenEndpointLimit   req/window)
 //   - POST /auth/login/begin by IP      (ceremonyBeginLimit   req/window)
 //   - POST /enrol/begin        by IP    (same ceremonyLimiter instance)
 //   - GET  /admin/grants/check by calling principal (grantsCheckLimit req/window)
@@ -30,7 +30,7 @@ import (
 )
 
 const (
-	// tokenEndpointLimit: max client_credentials attempts per client_id per minute.
+	// tokenEndpointLimit: max token attempts per source IP and client_id per minute.
 	// A legitimate agent re-auths at most once per 15-min JWT TTL; 60/min is a very
 	// wide margin while blocking credential-stuffing runs.
 	tokenEndpointLimit  = 60
@@ -131,4 +131,11 @@ func clientIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// tokenLimitKey keys the token endpoint's limit on who is calling as well as who
+// they claim to be. The client_id is unauthenticated, so a limit on it alone
+// would let anyone lock that client out.
+func tokenLimitKey(r *http.Request, clientID string) string {
+	return clientIP(r) + " " + clientID
 }
