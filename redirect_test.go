@@ -53,10 +53,17 @@ func TestIsAllowedRedirect(t *testing.T) {
 		// in-estate. Modern browsers also block or warn on credential-in-URL
 		// navigation, so this is not exploitable.
 		{name: "embedded credential in-estate host", input: "https://evil.com@l42.eu/", want: true},
-		// Relative path without leading slash: parsed as a bare path with no host.
-		// The browser resolves it relative to aithne.l42.eu so the user stays
-		// in-estate. Malformed but not an open redirect.
-		{name: "relative path no leading slash", input: "evil.com/path", want: true},
+		// Unsafe: not a path starting with a single slash
+		{name: "relative path no leading slash", input: "evil.com/path", want: false},
+		{name: "http scheme without host", input: "http:/evil.com", want: false},
+		{name: "https scheme without host", input: "https:/evil.com", want: false},
+		{name: "slash-backslash path", input: `/\evil.com`, want: false},
+		{name: "backslash later in path", input: `/a\b`, want: false},
+		{name: "backslash before userinfo", input: `https://evil.com\@l42.eu/`, want: false},
+		{name: "leading space", input: " //evil.com", want: false},
+		{name: "javascript with slash path", input: "javascript:/a", want: false},
+		{name: "encoded double slash", input: "/%2F%2Fevil.com", want: false},
+		{name: "tab between slashes", input: "/\t/evil.com", want: false},
 
 		// Dev-environment: localhost origins accepted (any port, or no port).
 		{name: "dev localhost with port", input: "http://localhost:3000/path", environment: "development", want: true},
