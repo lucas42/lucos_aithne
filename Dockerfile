@@ -4,7 +4,7 @@ FROM lucas42/lucos_navbar:2.3.4 AS navbar
 # Vocabulary stage: canonical scope vocabulary from lucos_auth_scopes.
 # Named stage so Dependabot can track the tag + digest (COPY --from=<digest>
 # without a tag receives no Dependabot PRs — see dependabot-core #5103).
-FROM lucas42/lucos_auth_scopes:1.3.13@sha256:828d35c80b38e185709337a55f80d422467576b73912a53f90603b0cde571165 AS scopes
+FROM lucas42/lucos_auth_scopes:1.4.1@sha256:da849df3fc6a825e1588f45a7cd48beb9e234c78cbe4e058ec896933c7d1948d AS scopes
 
 # Build stage: compile the Go binary as a static executable
 FROM golang:1.27.5 AS builder
