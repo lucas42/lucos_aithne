@@ -3,15 +3,47 @@
 **Audience:** the operator with admin access to `lucos_aithne` (currently lucas42 only in
 production).
 
-**Two different scenarios — pick the right one.** The response differs significantly:
+**Three scenarios — pick the right one.** The response differs significantly:
 
 | Scenario | What's compromised | Effect |
 |---|---|---|
 | **A** | An agent `client_secret` (machine key) | Attacker can mint tokens as that agent |
 | **B** | The signing key material (`SIGNING_KEK` or the SQLite DB) | Attacker can forge tokens as *anyone* |
+| **C** | A person's device, passkey or session cookie | Attacker can act as that person |
 
 Scenario B is more severe. Do not conflate them — the remediation that helps in B
 (rotating the signing key) is actively harmful in A.
+
+---
+
+## Signing out, and sessions which apps keep
+
+Signing out is not an incident response tool: it only ends the session in the browser you use it from.
+
+| Action | Ends | Leaves running |
+|---|---|---|
+| Sign out on aithne | That browser's IdP session and `aithne_session` cookie | IdP sessions in other browsers; any copy of an `aithne_session` token, until it expires (up to 15 minutes); app sessions |
+| Sign out of lucos_locations or lucos_campaigns | That browser's app cookie | The aithne session, so the app can be signed back into without a passkey; any copy of the app cookie |
+
+Most apps check the aithne token on every request, so the windows in this runbook (≤20 minutes) apply to them. These keep their **own** session, which revoking anything in aithne does not end:
+
+| App | Session lasts | How to end it |
+|---|---|---|
+| lucos_locations | 168 hours from sign-in (oauth2-proxy's default, lucas42/lucos_locations#122) | Rotate its `OAUTH2_PROXY_COOKIE_SECRET` |
+| lucos_campaigns | 168 hours from sign-in | Rotate its `OAUTH2_PROXY_COOKIE_SECRET` |
+| lucos_worlds | Until 120 minutes without use (BookStack's default); no upper limit while in use | Delete its session files |
+
+Each of these ends **everyone's** sessions on that app. Do them **at least 20 minutes after** revoking in aithne, otherwise a token issued beforehand can start a new app session.
+
+**lucos_locations and lucos_campaigns:** set a new value for each in lucos_creds `production` (lucas42 only), then redeploy. A container restart doesn't pick up the new value. `openssl rand -hex 16` makes a suitable one.
+
+**lucos_worlds:** on its host:
+
+```sh
+docker exec lucos_worlds_web find /config/www/framework/sessions -type f ! -name .gitignore -delete
+```
+
+BookStack API tokens are separate and survive this. Check the person's user page in BookStack (Settings → Users) and delete any you don't recognise.
 
 ---
 
@@ -70,7 +102,7 @@ minted before the revocation remains cryptographically valid:
 - Consumers cache the JWKS for up to **5 minutes**, so verification continues even after
   the token has technically expired on some consumer clocks.
 
-**Worst-case effective window: ≤20 minutes from the time you revoke.**
+**Worst-case effective window: ≤20 minutes from the time you revoke.** If the agent held a scope for one of the apps which keep their own session (above), end that app's sessions too.
 
 This is a fundamental property of the stateless JWT design (no per-request callback to
 aithne) and cannot be shortened in scenario A. Downstream services cannot be notified;
@@ -260,73 +292,107 @@ unable to refresh.
 
 ---
 
-## Scenario C — Compromised human passkey (stolen device / compromised authenticator)
+## Scenario C — Cut a person off (lost or stolen device, copied cookie, compromised passkey)
 
 ### What's happening
 
-A human user's WebAuthn credential is on a device that has been stolen or otherwise
-compromised. The attacker can use that device to authenticate at `/auth/login/finish`
-and mint new access tokens, and — since ADR-0003 introduced long-lived IdP sessions —
-can also silently re-mint access tokens via `/auth/remint` using any IdP session
-established before the device was compromised.
+Someone may be able to act as a human user: they have the device holding their passkey,
+or a copy of their session cookies. A passkey allows new logins at `/auth/login`. An IdP
+session (up to 72 hours) allows new access tokens from `/auth/remint` for as long as the
+person has an active passkey.
 
-### Step 1 — Revoke the WebAuthn credential and IdP sessions
+Do the steps in order. Skip step 3 if the passkey itself is fine (e.g. only a cookie was
+copied).
 
-Revoking the credential prevents new WebAuthn logins. Revoking the IdP sessions prevents
-the attacker from using the existing IdP-session cookie to re-mint access tokens.
-**Both steps are required.** A credential revocation alone does not stop re-mints while
-an active IdP session exists.
+### Before you start
 
-You need the principal's **internal UUID** for the IdP-session revocation. Resolve it
-first if you don't have it:
+You need an `aithne:admin` token. Sign in to aithne on a device you trust, copy the value
+of the `aithne_session` cookie from the browser's developer tools, then:
 
 ```sh
-# Find the principal_id for a contact ID (human principal):
-curl -s "https://aithne.l42.eu/admin/grants?principal_id=..." \
-     -H "Authorization: Bearer <your-admin-jwt>"
-# (Or look it up in the admin UI: /admin/grants?contact_id=<contact-id>)
+TOKEN='<cookie value>'   # lasts 15 minutes; copy a fresh one if you get a 401
 ```
 
-**Step 1a — Revoke IdP sessions** (closes the re-mint path immediately):
+**If the lost device held your own passkey and there is no other admin:** you can't sign
+in, so first re-enrol on a new device using
+[bootstrap-first-admin.md](bootstrap-first-admin.md) (`--bootstrap-invite`, which needs
+host access and `BOOTSTRAP_ADMIN_CONTACT_ID`). That replaces the old passkey. Then do step 1,
+**skip steps 2 and 3** (they would remove your own admin grant or your new passkey), and
+carry on from step 4.
+
+Find the person's principal ID from their lucos_contacts ID:
 
 ```sh
-curl -s -X DELETE \
-     "https://aithne.l42.eu/admin/principals/<principal-uuid>/idp-sessions" \
-     -H "Authorization: Bearer <your-admin-jwt>"
-# Response: {"revoked": N}  where N is the number of sessions invalidated.
+curl -s https://aithne.l42.eu/admin/human-principals -H "Authorization: Bearer $TOKEN"
+# [{"contact_id":"…","principal_id":"…"}, …]
+PRINCIPAL='<principal_id>'
 ```
 
-After this call, any attempt to use `/auth/remint` with an existing IdP-session cookie
-returns 401. The re-mint path is closed.
+### Step 1 — Revoke their IdP sessions
 
-**Step 1b — Revoke the WebAuthn credential** (closes the direct login path):
+```sh
+curl -s -X DELETE "https://aithne.l42.eu/admin/principals/$PRINCIPAL/idp-sessions" \
+     -H "Authorization: Bearer $TOKEN"
+# {"revoked":N}
+```
 
-The human passkey revocation is not yet exposed in the admin UI. Use the API via the
-`/admin/machine-keys/` endpoint to revoke the credential:
-> _Note: a dedicated human-credential revocation endpoint is tracked separately._
-> In the meantime, revoke via a direct DB update or contact lucas42.
+`/auth/remint` now returns 401 for those sessions. This signs them out on **all** their
+devices.
 
-### Step 2 — Understand the residual access-token window
+### Step 2 — Revoke scope grants, if they shouldn't get access back yet
 
-After step 1, the attacker cannot mint any new tokens. However:
+```sh
+curl -s "https://aithne.l42.eu/admin/grants?principal_id=$PRINCIPAL&environment=production" \
+     -H "Authorization: Bearer $TOKEN"
+# For each "id" returned:
+curl -s -X DELETE https://aithne.l42.eu/admin/grants/<grant-id> -H "Authorization: Bearer $TOKEN"
+```
 
-- Any access token (`aithne_session` JWT) already minted is valid for **up to 15 minutes**
-  from when it was issued.
-- Consumer JWKS caches add up to **5 minutes** on top.
+### Step 3 — Revoke the passkey
 
-**Worst-case residual window: ≤20 minutes from the time you complete step 1.**
+There is no endpoint which lists passkeys, so read the ID from the database, on aithne's
+host:
 
-This is the same window as Scenario A. It is a fundamental property of the stateless JWT
-design and cannot be shortened without out-of-band consumer intervention.
+```sh
+docker run --rm -v lucos_aithne_credential_store:/data:ro alpine sh -c \
+  "apk add -q sqlite && sqlite3 /data/aithne.db \"SELECT id, label, created_at FROM credentials WHERE principal_id='<principal_id>' AND type='webauthn' AND revoked_at IS NULL\""
+```
 
-### Step 3 — Issue a re-enrolment invite (when ready to restore access)
+Then revoke it. Despite its name, this endpoint revokes any credential:
 
-Once the incident is contained and the user has a new/secure device:
+```sh
+curl -s -o /dev/null -w "%{http_code}\n" -X DELETE \
+     https://aithne.l42.eu/admin/machine-keys/<credential-id> -H "Authorization: Bearer $TOKEN"
+# 204
+```
+
+Issuing a new invite and enrolling with it (step 6) also removes the old passkey, but
+only once someone has completed it. It does **not** end IdP sessions, so don't skip step 1.
+
+**Then run step 1 again**, to end any session started between steps 1 and 3.
+
+### Step 4 — Wait 20 minutes
+
+Any access token (`aithne_session`) already issued stays valid for up to **15 minutes**,
+and consumer JWKS caches add up to **5 minutes**. This is a property of the stateless
+token design.
+
+### Step 5 — End app sessions
+
+See [Signing out, and sessions which apps keep](#signing-out-and-sessions-which-apps-keep).
+
+A lost phone may hold credentials which aithne knows nothing about, such as its OwnTracks
+publishing password. This runbook doesn't cover those.
+
+**If the person was an admin**, their token could have been used until step 4 finished:
+check for grants, invites and machine keys you don't recognise.
+
+### Step 6 — Restore access (when ready)
 
 1. Issue a re-enrolment invite via the admin UI (`/admin/invites`).
-2. The user completes `/enrol` on the new device, which atomically wipes the old passkey
-   and registers the new one.
-3. Verify the user can log in via `/auth/login`.
+2. The user completes `/enrol` on the new device, which replaces the old passkey.
+3. Re-grant any scopes removed in step 2.
+4. Verify the user can log in via `/auth/login`.
 
 ---
 
@@ -335,16 +401,16 @@ Once the incident is contained and the user has a new/secure device:
 | Action | Scenario A: agent secret | Scenario B: signing key | Scenario C: human passkey |
 |---|---|---|---|
 | Revoke machine_key credential | ✅ Do first | No effect | — |
-| Revoke WebAuthn credential | — | No effect | ✅ Do first |
-| **Revoke IdP sessions** | — | — | **✅ Do first (step 1a)** |
+| Revoke WebAuthn credential | — | No effect | ✅ Step 3 |
+| **Revoke IdP sessions** | — | — | **✅ Do first (step 1)** |
 | Revoke scope grants | ✅ Do first | Partial | Optional |
 | `POST /admin/rotate-signing-key` | ❌ Do NOT | ✅ Do first | ❌ Do NOT |
-| Effective window before full lockout | ≤20 min | ≤35 min for reachable consumers; **unbounded for a serve-stale consumer that can't refresh** until Step 3 forces it | ≤20 min |
+| Effective window before full lockout (apps with their own session excepted, see above) | ≤20 min | ≤35 min for reachable consumers; **unbounded for a serve-stale consumer that can't refresh** until Step 3 forces it | ≤20 min |
 | New tokens minted after remediation | Immediately blocked | Immediately blocked | Immediately blocked |
 
 The two-layer model after ADR-0003: for human principals, revoking the passkey credential
-closes the direct login path, but the IdP session (up to 72 h) can still drive re-mints
-until explicitly revoked. **Always revoke IdP sessions as part of a human credential
+closes the direct login path and stops re-mints, but the IdP session (up to 72 h) is not
+itself revoked, and works again once the person has a new passkey. **Always revoke IdP sessions as part of a human credential
 compromise response.**
 
 ---
