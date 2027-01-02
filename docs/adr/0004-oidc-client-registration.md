@@ -100,3 +100,9 @@ Raised by lucos-security ([lucos_aithne#291](https://github.com/lucas42/lucos_ai
 Severity was assessed as low — `HasRedirectURI` is an exact string match (no wildcard repointing), and `handleAuthCodeGrant` unconditionally requires the client secret, so a captured authorization code redirected to a rogue local listener isn't independently redeemable — but it's a real, avoidable widening of production's registered-client surface, and architectural rather than a one-off mistake (it recurs for every future client needing both a prod and dev redirect_uri in the manifest).
 
 **Fix:** `reconcileOIDCClients` now takes `environment` (already available in `main()`, passed the same way as to `bootstrapAdmin`) and drops any `redirect_uri` whose host is loopback (`localhost`, or an IP where `net.IP.IsLoopback()` is true) before upserting, whenever `environment != "development"`. Dropped URIs are logged, never cause the reconcile to fail — consistent with §3's log-don't-fail posture. The single-manifest design (§1) is unchanged; this only narrows what actually reaches a non-development `oidc_clients` row.
+
+## Amendment — 2027-01-02: per-client `allowed_scopes`
+
+A client could request any scope the person signing in held ([lucos_aithne#379](https://github.com/lucas42/lucos_aithne/issues/379)). Each manifest entry now has an `allowed_scopes` list. `/oauth2/authorize` refuses any other scope with `invalid_scope`, apart from `openid`, `profile` and `email`; a client with no list (including an orphaned table row) can only ask for those. The list is read from the embedded manifest rather than stored in the table.
+
+Unlike the skips in §3, a listed scope that isn't in the scope vocabulary stops aithne from starting, as that is a mistake in the committed manifest.

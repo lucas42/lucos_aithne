@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -3389,10 +3390,18 @@ func newOIDCMuxWithContacts(s *store.Store, contacts *contactsClient) *http.Serv
 	mux.HandleFunc("/.well-known/jwks.json", token.JWKSHandler(func() ([]*store.SigningKey, error) {
 		return s.ListVerificationKeys(token.VerificationWindow)
 	}))
-	mux.HandleFunc("/oauth2/authorize", handleAuthorize(s, testIssuer, "development"))
+	mux.HandleFunc("/oauth2/authorize", handleAuthorize(s, testIssuer, "development", testAllowedScopes))
 	mux.HandleFunc("/oauth2/token", handleOAuth2Token(s, testIssuer, "development", noopLimiter(), contacts))
 	mux.HandleFunc("/oauth2/userinfo", handleUserinfo(s, testIssuer, contacts))
 	return mux
+}
+
+// testAllowedScopes is the allowlist newOIDCMux uses; other test clients have none.
+var testAllowedScopes = map[string][]string{
+	"rp-narrow":         {"render-ui"},
+	"rp-idtoken-scopes": {"render-ui"},
+	"rp-zero-grant":     {"render-ui"},
+	"rp-allowlist":      {"render-ui"},
 }
 
 // createTestOIDCClient registers a test OIDC client directly in the store and
@@ -6639,5 +6648,86 @@ func TestAdminHumanPrincipals_MethodNotAllowed(t *testing.T) {
 
 	if rr.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 405, got %d", rr.Code)
+	}
+}
+
+func TestOAuth2Authorize_AllowedScopes(t *testing.T) {
+	s, err := store.Open(":memory:", testMainKEK)
+	if err != nil {
+		t.Fatalf("open test store: %v", err)
+	}
+	defer s.Close()
+	if _, err := s.GetOrCreateActiveSigningKey(); err != nil {
+		t.Fatalf("signing key: %v", err)
+	}
+	mux := newOIDCMux(s)
+	createTestOIDCClient(t, s, "rp-allowlist", []string{"https://rp.test/cb"})
+	createTestOIDCClient(t, s, "rp-nolist", []string{"https://rp.test/cb"})
+
+	// The person holds both scopes, so only the client's list can refuse them.
+	cookie := mintSessionCookie(t, s, "ada")
+	principal, err := s.GetPrincipalByExternalID(store.PrincipalClassHuman, "ada")
+	if err != nil {
+		t.Fatalf("get principal: %v", err)
+	}
+	for _, scope := range []string{"render-ui", "aithne:admin"} {
+		if _, err := s.CreateGrant(principal.ID, scope, "development", "test", testMainVocab); err != nil {
+			t.Fatalf("grant %s: %v", scope, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		clientID, scope string
+		allowed         bool
+	}{
+		{"rp-allowlist", "openid profile email render-ui", true},
+		{"rp-allowlist", "openid render-ui aithne:admin", false},
+		{"rp-nolist", "openid profile email", true},
+		{"rp-nolist", "openid render-ui", false},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/oauth2/authorize?response_type=code&state=s&client_id="+tc.clientID+
+			"&redirect_uri="+url.QueryEscape("https://rp.test/cb")+"&scope="+url.QueryEscape(tc.scope), nil)
+		req.AddCookie(cookie)
+		rr := httptest.NewRecorder()
+		mux.ServeHTTP(rr, req)
+		u, err := url.Parse(rr.Header().Get("Location"))
+		if err != nil {
+			t.Fatalf("parse redirect: %v", err)
+		}
+		gotCode, gotError := u.Query().Get("code") != "", u.Query().Get("error")
+		wantError := ""
+		if !tc.allowed {
+			wantError = "invalid_scope"
+		}
+		if gotCode != tc.allowed || gotError != wantError {
+			t.Errorf("%s %q: got code=%v error=%q, want code=%v error=%q", tc.clientID, tc.scope, gotCode, gotError, tc.allowed, wantError)
+		}
+	}
+}
+
+func TestOIDCAllowedScopes_UnknownScopeIsAnError(t *testing.T) {
+	manifest := []byte(`[{"client_id":"rp","allowed_scopes":["render-ui","made:up"]}]`)
+	if _, err := oidcAllowedScopes(manifest, testMainVocab); err == nil || !strings.Contains(err.Error(), "made:up") {
+		t.Errorf("expected an error naming made:up, got %v", err)
+	}
+}
+
+// Runs against the real manifest and the fetched vocabulary, as startup does.
+func TestOIDCAllowedScopes_CommittedManifest(t *testing.T) {
+	vocab, err := parseScopesYAML(scopesYAML)
+	if err != nil {
+		t.Fatalf("parse scopes.yaml: %v", err)
+	}
+	got, err := oidcAllowedScopes(oidcClientsJSON, vocab)
+	if err != nil {
+		t.Fatalf("oidcAllowedScopes: %v", err)
+	}
+	want := map[string][]string{
+		"lucos_locations": {"locations:read"},
+		"lucos_worlds":    {"worlds:admin"},
+		"lucos_campaigns": {"campaigns:use"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }

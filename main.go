@@ -306,6 +306,8 @@ type oidcClientManifestEntry struct {
 	ClientID     string   `json:"client_id"`
 	ClientName   string   `json:"client_name"`
 	RedirectURIs []string `json:"redirect_uris"`
+	// AllowedScopes are the aithne scopes this client may request, on top of oidcScopes.
+	AllowedScopes []string `json:"allowed_scopes"`
 }
 
 // parseOIDCClientManifest parses the embedded oidc_clients.json manifest.
@@ -315,6 +317,28 @@ func parseOIDCClientManifest(data []byte) ([]oidcClientManifestEntry, error) {
 		return nil, fmt.Errorf("parse oidc_clients.json: %w", err)
 	}
 	return entries, nil
+}
+
+// oidcAllowedScopes maps each manifest client_id to its allowed_scopes. An
+// unparseable manifest gives an empty map (no client may request any aithne
+// scope), in line with reconcileOIDCClients. A scope missing from the
+// vocabulary is an error.
+func oidcAllowedScopes(manifestJSON []byte, vocab *store.Vocabulary) (map[string][]string, error) {
+	allowed := make(map[string][]string)
+	entries, err := parseOIDCClientManifest(manifestJSON)
+	if err != nil {
+		log.Printf("oidc allowed scopes: %v — no client may request any aithne scope", err)
+		return allowed, nil
+	}
+	for _, entry := range entries {
+		for _, scope := range entry.AllowedScopes {
+			if !vocab.Contains(scope) {
+				return nil, fmt.Errorf("oidc_clients.json: client %q allows unknown scope %q", entry.ClientID, scope)
+			}
+		}
+		allowed[entry.ClientID] = entry.AllowedScopes
+	}
+	return allowed, nil
 }
 
 // parseClientKeysBySystem parses the CLIENT_KEYS env var — lucos_creds'
@@ -1667,6 +1691,11 @@ func main() {
 	}
 	log.Printf("Scope vocabulary loaded: %v", vocab.All())
 
+	allowedScopes, err := oidcAllowedScopes(oidcClientsJSON, vocab)
+	if err != nil {
+		log.Fatalf("Invalid OIDC client manifest: %v", err)
+	}
+
 	// Read the signing key KEK from the environment. The raw value is run through
 	// SHA-256 to produce the 32-byte AES-256-GCM key, so any high-entropy string
 	// of any length is accepted. Stored in lucos_creds as SIGNING_KEK.
@@ -1825,7 +1854,7 @@ func main() {
 	mux.HandleFunc("/auth/remint", handleReMint(s, issuer, environment, issuer))
 
 	// OAuth2/OIDC endpoints (ADR §1, §5).
-	mux.HandleFunc("/oauth2/authorize", handleAuthorize(s, issuer, environment))
+	mux.HandleFunc("/oauth2/authorize", handleAuthorize(s, issuer, environment, allowedScopes))
 	mux.HandleFunc("/oauth2/token", handleOAuth2Token(s, issuer, environment, tokenLimiter, contacts))
 	mux.HandleFunc("/oauth2/userinfo", handleUserinfo(s, issuer, contacts))
 
