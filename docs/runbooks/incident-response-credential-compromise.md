@@ -16,6 +16,37 @@ Scenario B is more severe. Do not conflate them — the remediation that helps i
 
 ---
 
+## Signing out, and sessions which apps keep
+
+Signing out is not an incident response tool: it only ends the session in the browser you use it from.
+
+| Action | Ends | Leaves running |
+|---|---|---|
+| Sign out on aithne | That browser's IdP session and `aithne_session` cookie | IdP sessions in other browsers; any copy of an `aithne_session` token, until it expires (up to 15 minutes); app sessions |
+| Sign out of lucos_locations or lucos_campaigns | That browser's app cookie | The aithne session, so the app can be signed back into without a passkey; any copy of the app cookie |
+
+Most apps check the aithne token on every request, so the windows in this runbook (≤20 minutes) apply to them. These keep their **own** session, which revoking anything in aithne does not end:
+
+| App | Session lasts | How to end it |
+|---|---|---|
+| lucos_locations | 168 hours from sign-in (oauth2-proxy's default, lucas42/lucos_locations#122) | Rotate its `OAUTH2_PROXY_COOKIE_SECRET` |
+| lucos_campaigns | 168 hours from sign-in | Rotate its `OAUTH2_PROXY_COOKIE_SECRET` |
+| lucos_worlds | Until 120 minutes without use (BookStack's default); no upper limit while in use | Delete its session files |
+
+Each of these ends **everyone's** sessions on that app. Do them **at least 20 minutes after** revoking in aithne, otherwise a token issued beforehand can start a new app session.
+
+**lucos_locations and lucos_campaigns:** set a new value for each in lucos_creds `production` (lucas42 only), then redeploy. A container restart doesn't pick up the new value. `openssl rand -hex 16` makes a suitable one.
+
+**lucos_worlds:** on its host:
+
+```sh
+docker exec lucos_worlds_web find /config/www/framework/sessions -type f ! -name .gitignore -delete
+```
+
+BookStack API tokens are separate and survive this. Check the person's user page in BookStack (Settings → Users) and delete any you don't recognise.
+
+---
+
 ## Scenario A — Compromised `client_secret`
 
 ### What's happening
@@ -267,8 +298,8 @@ unable to refresh.
 
 Someone may be able to act as a human user: they have the device holding their passkey,
 or a copy of their session cookies. A passkey allows new logins at `/auth/login`. An IdP
-session (up to 72 hours) allows new access tokens from `/auth/remint`, even after the
-passkey is revoked.
+session (up to 72 hours) allows new access tokens from `/auth/remint` for as long as the
+person has an active passkey.
 
 Do the steps in order. Skip step 3 if the passkey itself is fine (e.g. only a cookie was
 copied).
@@ -285,8 +316,9 @@ TOKEN='<cookie value>'   # lasts 15 minutes; copy a fresh one if you get a 401
 **If the lost device held your own passkey and there is no other admin:** you can't sign
 in, so first re-enrol on a new device using
 [bootstrap-first-admin.md](bootstrap-first-admin.md) (`--bootstrap-invite`, which needs
-host access and `BOOTSTRAP_ADMIN_CONTACT_ID`). That replaces the old passkey. Then carry on
-from step 1.
+host access and `BOOTSTRAP_ADMIN_CONTACT_ID`). That replaces the old passkey. Then do step 1,
+**skip steps 2 and 3** (they would remove your own admin grant or your new passkey), and
+carry on from step 4.
 
 Find the person's principal ID from their lucos_contacts ID:
 
@@ -337,6 +369,8 @@ curl -s -o /dev/null -w "%{http_code}\n" -X DELETE \
 Issuing a new invite and enrolling with it (step 6) also removes the old passkey, but
 only once someone has completed it. It does **not** end IdP sessions, so don't skip step 1.
 
+**Then run step 1 again**, to end any session started between steps 1 and 3.
+
 ### Step 4 — Wait 20 minutes
 
 Any access token (`aithne_session`) already issued stays valid for up to **15 minutes**,
@@ -375,8 +409,8 @@ check for grants, invites and machine keys you don't recognise.
 | New tokens minted after remediation | Immediately blocked | Immediately blocked | Immediately blocked |
 
 The two-layer model after ADR-0003: for human principals, revoking the passkey credential
-closes the direct login path, but the IdP session (up to 72 h) can still drive re-mints
-until explicitly revoked. **Always revoke IdP sessions as part of a human credential
+closes the direct login path and stops re-mints, but the IdP session (up to 72 h) is not
+itself revoked, and works again once the person has a new passkey. **Always revoke IdP sessions as part of a human credential
 compromise response.**
 
 ---
