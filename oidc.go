@@ -101,7 +101,7 @@ func handleOpenIDConfiguration(issuer string) http.HandlerFunc {
 
 // handleAuthorize serves GET /oauth2/authorize.
 // It implements the OIDC authorization-code flow entry point.
-func handleAuthorize(s *store.Store, issuer, environment string) http.HandlerFunc {
+func handleAuthorize(s *store.Store, issuer, environment string, allowedScopes map[string][]string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "405 Method Not Allowed", http.StatusMethodNotAllowed)
@@ -191,9 +191,19 @@ func handleAuthorize(s *store.Store, issuer, environment string) http.HandlerFun
 			return
 		}
 
-		if !slices.Contains(parseScopeParam(scopeStr), "openid") {
+		requestedScopes := parseScopeParam(scopeStr)
+		if !slices.Contains(requestedScopes, "openid") {
 			redirectError("invalid_scope", "scope must include openid")
 			return
+		}
+
+		// Checked regardless of who's signing in: this limits the client, not the person.
+		for _, scope := range requestedScopes {
+			if !slices.Contains(oidcScopes, scope) && !slices.Contains(allowedScopes[clientID], scope) {
+				reqLogger(r).Printf("handleAuthorize: client %q may not request scope %q", clientID, scope)
+				redirectError("invalid_scope", "this client may not request one of these scopes")
+				return
+			}
 		}
 
 		// --- Phase 3: check session cookie ---
