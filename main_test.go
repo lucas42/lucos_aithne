@@ -6731,3 +6731,52 @@ func TestOIDCAllowedScopes_CommittedManifest(t *testing.T) {
 		t.Errorf("got %v, want %v", got, want)
 	}
 }
+
+func TestStore_ReplaceWebAuthnCredentialAndConsumeInvite_RevokesIDPSessions(t *testing.T) {
+	s, err := store.Open(":memory:", testMainKEK)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer s.Close()
+	session := func(contactID string) (string, string) {
+		p, err := s.CreatePrincipal(store.PrincipalClassHuman, contactID)
+		if err != nil {
+			t.Fatalf("CreatePrincipal: %v", err)
+		}
+		raw, _, err := s.CreateIDPSession(p.ID)
+		if err != nil {
+			t.Fatalf("CreateIDPSession: %v", err)
+		}
+		return p.ID, raw
+	}
+	revoked := func(raw string) bool {
+		got, err := s.GetIDPSessionByToken(raw)
+		if errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("session is missing")
+		}
+		return err != nil || got.RevokedAt != nil
+	}
+	dave, daveSession := session("dave")
+	_, erinSession := session("erin")
+	if _, err := s.CreateInvite("invite", "dave", "admin"); err != nil {
+		t.Fatalf("CreateInvite: %v", err)
+	}
+
+	// A failed enrolment revokes nothing
+	if _, err := s.ReplaceWebAuthnCredentialAndConsumeInvite(dave, "no-such-invite", []byte(`{}`), "key"); err == nil {
+		t.Fatal("expected an unknown invite to fail")
+	}
+	if revoked(daveSession) {
+		t.Error("failed enrolment revoked a session")
+	}
+
+	if _, err := s.ReplaceWebAuthnCredentialAndConsumeInvite(dave, "invite", []byte(`{}`), "key"); err != nil {
+		t.Fatalf("ReplaceWebAuthnCredentialAndConsumeInvite: %v", err)
+	}
+	if !revoked(daveSession) {
+		t.Error("earlier session wasn't revoked")
+	}
+	if revoked(erinSession) {
+		t.Error("someone else's session was revoked")
+	}
+}

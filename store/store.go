@@ -629,8 +629,9 @@ func HashToken(rawToken string) string {
 //  1. Deletes all existing WebAuthn credentials for principalID.
 //  2. Inserts a new WebAuthn credential.
 //  3. Marks the enrolment invite identified by rawToken as used.
+//  4. Revokes the principal's IdP sessions.
 //
-// All three steps execute in a single SQLite transaction. This ensures that a
+// All four steps execute in a single SQLite transaction. This ensures that a
 // re-enrolment (recovery) wipes the old compromised passkey, registers the new
 // one, and consumes the invite — or rolls back entirely on any failure.
 // Returns the newly created Credential on success.
@@ -680,6 +681,14 @@ func (s *Store) ReplaceWebAuthnCredentialAndConsumeInvite(principalID, rawToken 
 		// Either the invite doesn't exist or it was already used — both are
 		// unexpected at this point in the flow (begin already validated it).
 		return nil, ErrInviteUsed
+	}
+
+	// 4. Sessions started under the old passkey mustn't outlive it.
+	if _, err := tx.Exec(
+		`UPDATE idp_sessions SET revoked_at = ? WHERE principal_id = ? AND revoked_at IS NULL`,
+		now.Format(time.RFC3339), principalID,
+	); err != nil {
+		return nil, fmt.Errorf("store: revoke idp sessions: %w", err)
 	}
 
 	if err := tx.Commit(); err != nil {

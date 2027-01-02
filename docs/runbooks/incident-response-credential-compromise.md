@@ -316,9 +316,9 @@ TOKEN='<cookie value>'   # lasts 15 minutes; copy a fresh one if you get a 401
 **If the lost device held your own passkey and there is no other admin:** you can't sign
 in, so first re-enrol on a new device using
 [bootstrap-first-admin.md](bootstrap-first-admin.md) (`--bootstrap-invite`, which needs
-host access and `BOOTSTRAP_ADMIN_CONTACT_ID`). That replaces the old passkey. Then do step 1,
-**skip steps 2 and 3** (they would remove your own admin grant or your new passkey), and
-carry on from step 4.
+host access and `BOOTSTRAP_ADMIN_CONTACT_ID`). That replaces the old passkey and ends your
+IdP sessions. **Skip steps 1 to 3** (steps 2 and 3 would remove your own admin grant or your
+new passkey), and carry on from step 4.
 
 Find the person's principal ID from their lucos_contacts ID:
 
@@ -367,7 +367,8 @@ curl -s -o /dev/null -w "%{http_code}\n" -X DELETE \
 ```
 
 Issuing a new invite and enrolling with it (step 6) also removes the old passkey, but
-only once someone has completed it. It does **not** end IdP sessions, so don't skip step 1.
+only once someone has completed it. That also ends their aithne IdP sessions, though not
+sessions kept by apps. Don't skip step 1: until they enrol, nothing has ended them.
 
 **Then run step 1 again**, to end any session started between steps 1 and 3.
 
@@ -410,8 +411,8 @@ check for grants, invites and machine keys you don't recognise.
 
 The two-layer model after ADR-0003: for human principals, revoking the passkey credential
 closes the direct login path and stops re-mints, but the IdP session (up to 72 h) is not
-itself revoked, and works again once the person has a new passkey. **Always revoke IdP sessions as part of a human credential
-compromise response.**
+itself revoked until the person enrols a new passkey, which ends it. **Always revoke IdP
+sessions as part of a human credential compromise response.**
 
 ---
 
